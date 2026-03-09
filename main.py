@@ -101,6 +101,44 @@ class TokenResponse(BaseModel):
     expires_in: int
 
 
+class RegisterRequest(BaseModel):
+    username: Annotated[
+        str,
+        Field(
+            min_length=3,
+            max_length=30,
+            pattern=r"^[a-zA-Z0-9_.-]+$",
+            description="3-30 chars: letters, numbers, underscore, dot, dash",
+        ),
+    ]
+    password: Annotated[
+        str,
+        Field(min_length=8, max_length=128, description="Raw password, 8-128 chars"),
+    ]
+    full_name: Annotated[str | None, Field(default=None, max_length=80)] = None
+
+
+class ChangePasswordRequest(BaseModel):
+    current_password: Annotated[
+        str,
+        Field(min_length=8, max_length=128, description="Current password"),
+    ]
+    new_password: Annotated[
+        str,
+        Field(min_length=8, max_length=128, description="New password"),
+    ]
+
+    @model_validator(mode="after")
+    def validate_new_password(self):
+        if self.current_password == self.new_password:
+            raise ValueError("new_password must be different from current_password.")
+        return self
+
+
+class MessageResponse(BaseModel):
+    message: str
+
+
 JWT_ALGORITHM = "HS256"
 JWT_SECRET_KEY = os.getenv("JWT_SECRET_KEY", "dev-only-change-this-secret")
 ACCESS_TOKEN_EXPIRE_MINUTES = 30
@@ -111,10 +149,22 @@ oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/login", auto_error=False)
 _todos: dict[int, Todo] = {}
 _next_todo_id = 1
 _store_lock = Lock()
+_user_lock = Lock()
 
 
 def _hash_password(raw_password: str) -> str:
     return hashlib.sha256(raw_password.encode("utf-8")).hexdigest()
+
+
+def _normalize_username(raw_username: str) -> str:
+    return raw_username.strip().lower()
+
+
+def _validate_password_strength(raw_password: str) -> bool:
+    # Keep the rule easy to understand for beginners: at least one letter + one digit.
+    has_alpha = any(ch.isalpha() for ch in raw_password)
+    has_digit = any(ch.isdigit() for ch in raw_password)
+    return has_alpha and has_digit
 
 
 _users: dict[str, UserInDB] = {
@@ -326,12 +376,49 @@ def read_root():
 
 
 @app.post(
+    "/register",
+    response_model=User,
+    status_code=status.HTTP_201_CREATED,
+    responses={
+        409: {"model": ErrorResponse, "description": "Username already exists"},
+        422: {"model": ErrorResponse, "description": "Validation error"},
+    },
+)
+def register(payload: RegisterRequest):
+    username = _normalize_username(payload.username)
+    if not _validate_password_strength(payload.password):
+        raise _api_error(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            code="WEAK_PASSWORD",
+            message="Password must include at least one letter and one digit.",
+        )
+
+    with _user_lock:
+        if username in _users:
+            raise _api_error(
+                status_code=status.HTTP_409_CONFLICT,
+                code="USERNAME_EXISTS",
+                message="Username already exists.",
+                details={"username": username},
+            )
+        new_user = UserInDB(
+            username=username,
+            full_name=payload.full_name,
+            password_hash=_hash_password(payload.password),
+        )
+        _users[username] = new_user
+
+    return User(username=new_user.username, full_name=new_user.full_name)
+
+
+@app.post(
     "/login",
     response_model=TokenResponse,
     responses={401: {"model": ErrorResponse, "description": "Invalid credentials"}},
 )
 def login(form_data: Annotated[OAuth2PasswordRequestForm, Depends()]):
-    user = _users.get(form_data.username)
+    username = _normalize_username(form_data.username)
+    user = _users.get(username)
     if user is None or not _verify_password(form_data.password, user.password_hash):
         raise _api_error(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -351,6 +438,49 @@ def login(form_data: Annotated[OAuth2PasswordRequestForm, Depends()]):
 )
 def read_current_user(current_user: Annotated[User, Depends(get_current_user)]):
     return current_user
+
+
+@app.post(
+    "/change-password",
+    response_model=MessageResponse,
+    responses={
+        401: {"model": ErrorResponse, "description": "Unauthorized / wrong current password"},
+        422: {"model": ErrorResponse, "description": "Validation error"},
+    },
+)
+def change_password(
+    payload: ChangePasswordRequest,
+    current_user: Annotated[User, Depends(get_current_user)],
+):
+    if not _validate_password_strength(payload.new_password):
+        raise _api_error(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            code="WEAK_PASSWORD",
+            message="Password must include at least one letter and one digit.",
+        )
+
+    with _user_lock:
+        user = _users.get(current_user.username)
+        if user is None:
+            raise _api_error(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                code="USER_NOT_FOUND",
+                message="Current user does not exist.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        if not _verify_password(payload.current_password, user.password_hash):
+            raise _api_error(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                code="CURRENT_PASSWORD_INVALID",
+                message="Current password is incorrect.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+
+        _users[current_user.username] = user.model_copy(
+            update={"password_hash": _hash_password(payload.new_password)}
+        )
+
+    return MessageResponse(message="Password updated successfully.")
 
 
 @app.post(
